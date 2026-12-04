@@ -42,7 +42,7 @@ class SyncMonitorService:Service(){
         state.value=SyncMonitorStatus(true,message)
         getSystemService(NotificationManager::class.java).notify(NOTIFICATION,notification(message))
         view?.contentDescription="MaxRepo: "+message
-        view?.text=if(message.startsWith("Update available"))"M!" else if(message.startsWith("Updated"))"M✓" else "M"
+        view?.text=if(message.startsWith("Update available"))"M!" else if(message.startsWith("Updated")||message.startsWith("Verified"))"M✓" else "M"
     }
     private fun showBubble(){
         if(!Settings.canDrawOverlays(this)||view!=null)return
@@ -100,14 +100,14 @@ class SyncMonitorService:Service(){
                     val head=engine.head()
                     if(head!=seen){
                         if(approve){
-                            report("Checking project and preparing update…")
+                            report("Checking ZIP snapshot "+head.take(8)+"…")
                             require(!engine.needsRecovery()){"Previous update requires recovery review."}
                             val preview=engine.preview()
                             require(preview.remote.head==head){"Branch changed while preparing. Restart monitor."}
                             check(Prefs(applicationContext).activeLogin==account){"Account changed."}
                             if(wifi&&!wifiConnected()){report("Waiting for Wi-Fi.");delay(5000);continue}
                             val count=engine.applyAutomatic(preview)
-                            report(if(count==0)"Monitoring — project has no safe incoming updates." else "Updated "+count+" files; reopen Godot if needed.")
+                            report(if(count==0)"Verified "+head.take(8)+" — local files match GitHub." else "Updated "+count+" files from ZIP "+head.take(8)+"; reopen Godot.")
                         }else{
                             // First check reports an available snapshot; subsequent checks report new commits.
                             report("Update available — open MaxRepo to review.")

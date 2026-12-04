@@ -228,8 +228,13 @@ class SyncEngine(ctx:Context,account:String,uri:Uri,repo:String,branch:String,ht
         return applyRows(p,SyncDirection.PULL,rows,archiveMode=true)
     }
     suspend fun applyAutomatic(p:SyncPreview):Int {
-        val rows=SyncCore.automaticRows(p.changes)
-        if(rows.isEmpty())return 0
+        require("project.godot" in p.remote.files){"ZIP overwrite requires project.godot at the repository root."}
+        val rows=SyncCore.automaticRows(p.local,p.remote.files)
+        if(rows.isEmpty()){
+            require(remote.head()==p.remote.head){"Remote changed. Preview again."}
+            withContext(Dispatchers.IO){require(local.scan()==p.local){"Local project changed. Preview again."}}
+            return 0
+        }
         return applyRows(p,SyncDirection.PULL,rows,archiveMode=true)
     }
     suspend fun copyUpdates(p:SyncPreview,selected:Set<String>):Int =

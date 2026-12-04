@@ -45,12 +45,14 @@ class SyncCoreTest {
         assertEquals(listOf("main.gd","main.tscn"),rows.map{it.path})
         assertTrue(rows.all{it.direction==SyncDirection.PULL})
     }
-    @Test fun automaticPreservesLocalChanges(){
-        val b=mapOf("a" to "1","b" to "1")
-        val l=mapOf("a" to "1","b" to "local","uid" to "u")
-        val r=mapOf("a" to "2","b" to "1")
-        assertEquals(listOf("a"),SyncCore.automaticRows(SyncCore.plan(b,l,r)).map{it.path})
-        try{SyncCore.automaticRows(SyncCore.plan(b,l,r+("b" to "2")));fail("Conflict accepted")}catch(_:IllegalArgumentException){}
+    @Test fun automaticZipOverwriteRepairsStalePotatoProject(){
+        val local=mapOf("main.gd" to "old","main.tscn" to "locally edited","project.godot" to "local settings","main.gd.uid" to "uid","removed.gd" to "keep","README.md" to "same")
+        val remote=mapOf("main.gd" to "v1.3","main.tscn" to "v1.3","project.godot" to "repo settings","new.gd" to "new","README.md" to "same")
+        val rows=SyncCore.automaticRows(local,remote)
+        assertEquals(listOf("main.gd","main.tscn","new.gd","project.godot"),rows.map{it.path})
+        assertTrue(rows.all{it.direction==SyncDirection.PULL && it.remote!=null})
+        assertEquals(remote,local.filterKeys{it in remote}.toMutableMap().apply{rows.forEach{put(it.path,it.remote!!)}})
+        assertTrue(SyncCore.automaticRows(remote+mapOf("main.gd.uid" to "uid"),remote).isEmpty())
     }
     @Test fun streamingHash(){
         val file=java.io.File.createTempFile("sync-hash-test",".tmp")

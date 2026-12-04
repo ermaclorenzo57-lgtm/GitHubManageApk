@@ -37,7 +37,7 @@ fun LiveSyncPanel(vm:AppViewModel,initialRepo:String?){
         check(vm.login==account)
         return SyncEngine(vm.ctx,account,requireNotNull(uri),repo.trim(),branch.trim(),vm.api().http)
     }
-    fun invalidate(){preview=null;selected=emptySet();backup=false;recovery=false;archived=0;auto=false;status=""}
+    fun invalidate(){preview=null;selected=emptySet();backup=false;recovery=false;archived=0;auto=false;autoApprove=false;status=""}
     val picker=rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()){selected->
         if(selected!=null){
             try{vm.ctx.contentResolver.takePersistableUriPermission(selected,Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION);uri=selected;invalidate()}
@@ -58,6 +58,9 @@ fun LiveSyncPanel(vm:AppViewModel,initialRepo:String?){
             status="Preview ready."
         }catch(ex:kotlinx.coroutines.CancellationException){throw ex}catch(ex:Exception){status=errText(ex)}}
     },enabled=ready&&linked){Text("Preview clone / sync")}
+    Button(onClick={confirm="Overwrite from ZIP"},enabled=ready&&linked,modifier=Modifier.fillMaxWidth()){
+        Text("Download full ZIP and overwrite now")
+    }
     if(status.isNotBlank())Note(status)
     H("Automatic sync")
     Note("Checks the selected branch every five seconds during a user-started monitoring session. Downloads only when a new commit appears. Android or GitHub may suspend or slow checks.")
@@ -68,9 +71,9 @@ fun LiveSyncPanel(vm:AppViewModel,initialRepo:String?){
         if(monitor.message.isNotBlank())Note(monitor.message)
         Row(verticalAlignment=androidx.compose.ui.Alignment.CenterVertically){
             Checkbox(checked=autoApprove,onCheckedChange={autoApprove=it},enabled=ready)
-            Text("Automatically approve safe updates")
+            Text("Auto-approve full ZIP overwrite")
         }
-        Note("Auto-approve copies incoming files only when there is no conflict, never pushes or deletes local files, and stops for recovery. Save and close Godot before enabling automatic writes. The app cannot detect unsaved editor work.")
+        Note("GitHub wins: auto-approve downloads the full ZIP when files differ and replaces all differing matching project files, including local edits. Backups are required. Local-only files are preserved; nothing is pushed or deleted automatically. Save and close Godot before enabling. Stop monitoring before editing.")
         Row(verticalAlignment=androidx.compose.ui.Alignment.CenterVertically){
             Checkbox(checked=bubble,onCheckedChange={bubble=it},enabled=ready)
             Text("Show floating MaxRepo bubble")
@@ -83,7 +86,7 @@ fun LiveSyncPanel(vm:AppViewModel,initialRepo:String?){
             Text("Wi-Fi only")
         }
         Button(onClick={confirm="Start monitor"},enabled=ready&&linked){
-            Text(if(autoApprove)"Start 5-second auto-approve sync" else "Start 5-second monitoring")
+            Text(if(autoApprove)"Start 5-second ZIP overwrite" else "Start 5-second monitoring")
         }
     }
     if(backup){
@@ -126,7 +129,8 @@ fun LiveSyncPanel(vm:AppViewModel,initialRepo:String?){
     if(confirm.isNotEmpty()){
         val action=confirm
         AlertDialog(onDismissRequest={confirm=""},title={Text(action+" project changes?")},text={Text(when(action){
-            "Start monitor"->if(autoApprove)"Start automatic ZIP updates on this folder without individual approval? Save and close Godot before enabling; stop monitoring before editing. Conflicts, interrupted updates or rate limits pause the session. Backups are mandatory." else "Start a five-second update check with a visible notification? No files will be changed automatically."
+            "Start monitor"->if(autoApprove)"Allow GitHub to overwrite matching files, including local edits, without individual approval?\nRepository: "+repo.trim()+" / "+branch.trim()+"\nFolder: "+(uri?.lastPathSegment?:"")+"\nSave and close Godot before enabling; stop before editing. Backups are mandatory. Local-only files stay. Interrupted writes or other errors pause the session." else "Start a five-second update check with a visible notification? No files will be changed automatically."
+            "Overwrite from ZIP"->"Download the latest full repository ZIP and overwrite differing matching files, including local edits?\nRepository: "+repo.trim()+" / "+branch.trim()+"\nFolder: "+(uri?.lastPathSegment?:"")+"\nBackups are mandatory; local-only files stay. Close Godot first."
             "Push"->"Upload all reviewed outgoing files, including deletions, to the selected private repository. Check that no secrets are included."
             "Copy"->"Copy "+selected.size+" selected remote files into this folder. Replace "+p?.changes.orEmpty().count{it.path in selected && it.direction==SyncDirection.CONFLICT}+" explicitly selected conflicting files. No remote deletions will be applied; local-only files stay. A backup will be staged first. Close Godot before continuing."
             "ZIP update"->"Download the selected commit as a ZIP and replace all "+(p?.let{SyncCore.archiveRows(it.local,it.remote.files).size}?:0)+" differing tracked files in the selected folder, including local edits. Local-only files are not removed. Backups are kept. Close Godot and confirm that this is the correct project."
@@ -155,6 +159,14 @@ fun LiveSyncPanel(vm:AppViewModel,initialRepo:String?){
                     "Copy"->"Copied "+e.copyUpdates(requireNotNull(old),chosen)+" files. Local-only and unselected files were preserved."
                     "Push"->"Committed "+e.apply(requireNotNull(old),SyncDirection.PUSH)+" outgoing changes."
                     "ZIP update"->"ZIP applied: "+e.applyArchive(requireNotNull(old))+" files copied and verified."
+                    "Overwrite from ZIP"->{
+                        require(!e.needsRecovery()){"Previous update requires recovery review. Preview clone / sync to manage its backup."}
+                        val current=e.preview()
+                        val count=e.applyAutomatic(current)
+                        prefs.edit().putString("repo",repo.trim()).putString("branch",branch.trim()).putString("folder",uri.toString()).apply()
+                        if(count==0)"Verified "+current.remote.head.take(8)+" — local files match GitHub."
+                        else "ZIP applied: "+count+" files overwritten and verified at "+current.remote.head.take(8)+". Reopen Godot."
+                    }
                     "Restore"->{e.restore();"Restored local files."}
                     "Keep"->{e.keepBackupAndContinue();"Previous backup archived. Preview again."}
                     "Restore archived"->{e.restoreArchived();"Archived backup restored."}

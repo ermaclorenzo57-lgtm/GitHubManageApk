@@ -40,10 +40,10 @@ object SyncCore {
         require(total==size){"File size changed during verification."}
         return d.digest().joinToString(""){String.format(Locale.ROOT,"%02x",it.toInt() and 255)}
     }
-    fun automaticRows(changes:List<SyncChange>):List<SyncChange> {
-        require(changes.none{it.direction==SyncDirection.CONFLICT}){"Local conflict — review before updating."}
-        return changes.filter{it.direction==SyncDirection.PULL && it.remote!=null}
-    }
+    // Explicit ZIP overwrite authorization: GitHub wins for every matching path.
+    // Unrelated local files (including remote deletions) are left in place.
+    fun automaticRows(local:Map<String,String>,remote:Map<String,String>):List<SyncChange> =
+        archiveRows(local,remote)
     fun plan(base:Map<String,String>,local:Map<String,String>,remote:Map<String,String>):List<SyncChange> =
         (base.keys+local.keys+remote.keys).sorted().mapNotNull { p ->
             val b=base[p];val l=local[p];val r=remote[p]
