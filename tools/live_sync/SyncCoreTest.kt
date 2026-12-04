@@ -45,6 +45,17 @@ class SyncCoreTest {
         assertEquals(listOf("main.gd","main.tscn"),rows.map{it.path})
         assertTrue(rows.all{it.direction==SyncDirection.PULL})
     }
+    @Test fun automaticPreservesLocalChanges(){
+        val b=mapOf("a" to "1","b" to "1")
+        val l=mapOf("a" to "1","b" to "local","uid" to "u")
+        val r=mapOf("a" to "2","b" to "1")
+        assertEquals(listOf("a"),SyncCore.automaticRows(SyncCore.plan(b,l,r)).map{it.path})
+        try{SyncCore.automaticRows(SyncCore.plan(b,l,r+("b" to "2")));fail("Conflict accepted")}catch(_:IllegalArgumentException){}
+    }
+    @Test fun streamingHash(){
+        val file=java.io.File.createTempFile("sync-hash-test",".tmp")
+        try{file.writeText("potato");assertEquals(SyncCore.sha("potato".toByteArray()),SyncCore.sha(file))}finally{file.delete()}
+    }
     @Test fun exclusions(){
         listOf("../x","a/.git/config","a/.godot/cache","a/.env","/root","a\\b",".github/workflows/a.yml","a/private.pem","export_presets.cfg").forEach{assertFalse(it,SyncCore.allowed(it))}
         listOf("project.godot","scenes/main.tscn","assets/hero.glb",".gdignore").forEach{assertTrue(it,SyncCore.allowed(it))}

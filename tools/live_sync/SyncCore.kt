@@ -7,7 +7,10 @@ enum class SyncDirection { PULL, PUSH, CONFLICT }
 data class SyncChange(val path:String,val local:String?,val remote:String?,val direction:SyncDirection)
 
 object SyncCore {
-    const val MAX_FILE = 20 * 1024 * 1024
+    const val MAX_FILE = 100 * 1024 * 1024
+    const val SELECTIVE_MAX_FILE = 20 * 1024 * 1024
+    const val MAX_ZIP = 1024L * 1024 * 1024
+    const val MAX_STAGE = 2L * 1024 * 1024 * 1024
     const val MAX_FILES = 5000
     private val blocked = setOf(".git",".godot",".github",".gradle",".idea",".vscode","node_modules","__pycache__","build",".ssh")
     fun allowed(path:String):Boolean {
@@ -24,6 +27,22 @@ object SyncCore {
         val d=MessageDigest.getInstance("SHA-1")
         d.update(("blob "+bytes.size+"\u0000").toByteArray(Charsets.UTF_8))
         return d.digest(bytes).joinToString(""){String.format(Locale.ROOT,"%02x",it.toInt() and 255)}
+    }
+    fun sha(file:java.io.File):String {
+        val d=MessageDigest.getInstance("SHA-1")
+        val size=file.length()
+        d.update(("blob "+size+"\u0000").toByteArray(Charsets.UTF_8))
+        var total=0L
+        file.inputStream().buffered().use{input->
+            val buf=ByteArray(65536)
+            while(true){val n=input.read(buf);if(n<0)break;total+=n;d.update(buf,0,n)}
+        }
+        require(total==size){"File size changed during verification."}
+        return d.digest().joinToString(""){String.format(Locale.ROOT,"%02x",it.toInt() and 255)}
+    }
+    fun automaticRows(changes:List<SyncChange>):List<SyncChange> {
+        require(changes.none{it.direction==SyncDirection.CONFLICT}){"Local conflict — review before updating."}
+        return changes.filter{it.direction==SyncDirection.PULL && it.remote!=null}
     }
     fun plan(base:Map<String,String>,local:Map<String,String>,remote:Map<String,String>):List<SyncChange> =
         (base.keys+local.keys+remote.keys).sorted().mapNotNull { p ->

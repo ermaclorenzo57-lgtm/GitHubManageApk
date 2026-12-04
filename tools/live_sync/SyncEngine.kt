@@ -14,7 +14,7 @@ import java.security.MessageDigest
 private fun checkedSha(s:String?)=requireNotNull(s).also{require(it.matches(Regex("[0-9a-f]{40}"))){"Invalid Git object ID."}}
 private fun readLimited(input:InputStream):ByteArray=input.use {
     val out=ByteArrayOutputStream();val buf=ByteArray(32768)
-    while(true){val n=it.read(buf);if(n<0)break;require(out.size()+n<=SyncCore.MAX_FILE){"File exceeds the 20 MiB preview limit."};out.write(buf,0,n)}
+    while(true){val n=it.read(buf);if(n<0)break;require(out.size()+n<=SyncCore.SELECTIVE_MAX_FILE){"Selective transfers support 20 MiB; use ZIP mode for larger files."};out.write(buf,0,n)}
     out.toByteArray()
 }
 class SyncLocal(private val ctx:Context,val tree:Uri) {
@@ -51,6 +51,28 @@ class SyncLocal(private val ctx:Context,val tree:Uri) {
     }
     private fun file(path:String):Child?{val (parent,name)=locate(path,false)?:return null;return find(parent,name)?.also{require(!it.dir){"Directory blocks file."}}}
     fun read(path:String):ByteArray?=file(path)?.let{readLimited(resolver.openInputStream(it.uri)?:error("Cannot read file."))}
+    fun copyTo(path:String,dest:File):String? {
+        val source=file(path)?:return null
+        return copyChild(source,dest)
+    }
+    private fun copyChild(source:Child,dest:File):String {
+        val input=resolver.openInputStream(source.uri)?:error("Cannot read file.")
+        input.use{stream->FileOutputStream(dest).use{out->
+            var total=0L;val buf=ByteArray(65536)
+            while(true){val n=stream.read(buf);if(n<0)break;total+=n;require(total<=SyncCore.MAX_FILE){"File exceeds 100 MiB: "+source.name};out.write(buf,0,n)}
+            out.fd.sync()
+        }}
+        return SyncCore.sha(dest)
+    }
+    fun hash(path:String):String?{
+        val child=file(path)?:return null
+        return hashChild(child)
+    }
+    private fun hashChild(child:Child):String{
+        // A bounded disk spool supplies the exact size required for a Git blob hash.
+        val tmp=File.createTempFile("sync-hash-",".tmp",ctx.cacheDir)
+        try{return copyChild(child,tmp)}finally{tmp.delete()}
+    }
     fun scan():Map<String,String>{
         val out=linkedMapOf<String,String>();val seen=hashSetOf<String>();var nodes=0
         fun walk(folder:Uri,prefix:String,depth:Int){
@@ -60,20 +82,25 @@ class SyncLocal(private val ctx:Context,val tree:Uri) {
                 val p=prefix+c.name
                 if(!SyncCore.allowed(p))continue
                 if(c.dir)walk(c.uri,p+"/",depth+1)
-                else{require(out.size<SyncCore.MAX_FILES){"Project exceeds file limit."};out[p]=SyncCore.sha(readLimited(resolver.openInputStream(c.uri)?:error("Cannot read file.")))}
+                else{require(out.size<SyncCore.MAX_FILES){"Project exceeds file limit."};out[p]=hashChild(c)}
             }
         }
         walk(root,"",0);SyncCore.validatePaths(out.keys);return out
     }
     fun put(path:String,bytes:ByteArray?){
-        if(bytes==null){file(path)?.let{require(DocumentsContract.deleteDocument(resolver,it.uri)){"Delete refused."}};require(read(path)==null);return}
-        require(bytes.size<=SyncCore.MAX_FILE)
+        if(bytes==null){putFrom(path,null);return}
+        val tmp=File.createTempFile("sync-write-",".tmp",ctx.cacheDir)
+        try{tmp.writeBytes(bytes);putFrom(path,tmp)}finally{tmp.delete()}
+    }
+    fun putFrom(path:String,source:File?){
+        if(source==null){file(path)?.let{require(DocumentsContract.deleteDocument(resolver,it.uri)){"Delete refused."}};require(hash(path)==null);return}
+        require(source.length()<=SyncCore.MAX_FILE)
         val (parent,name)=locate(path,true)!!
         val existing=find(parent,name)
         require(existing==null||!existing.dir)
         val uri=existing?.uri?:create(parent,name,"application/octet-stream")
-        (resolver.openOutputStream(uri,"wt")?:error("Provider refused write.")).use{it.write(bytes)}
-        require(read(path)?.let{SyncCore.sha(it)}==SyncCore.sha(bytes)){"Write verification failed."}
+        (resolver.openOutputStream(uri,"wt")?:error("Provider refused write.")).use{out->source.inputStream().use{it.copyTo(out,65536)}}
+        require(hash(path)==SyncCore.sha(source)){"Write verification failed."}
     }
 }
 
@@ -87,7 +114,7 @@ class SyncRemote(private val http:GitHubHttp,repo:String,private val branch:Stri
         return r.json().asObj()?:error("Unexpected GitHub response.")
     }
     private suspend fun verifyPrivate(){require(req("GET","").b("private")){"Live Sync preview requires a private repository."}}
-    suspend fun head():String=checkedSha(req("GET","/git/ref/heads/"+ref).o("object")?.s("sha"))
+    suspend fun head():String=checkedSha(http.getJson(http.policy.apiBase+root+"/git/ref/heads/"+ref,etag=true).json().asObj()?.o("object")?.s("sha"))
     suspend fun snapshot():RemoteSyncSnapshot{
         verifyPrivate()
         val head=head();val tree=checkedSha(req("GET","/git/commits/"+head).o("tree")?.s("sha"))
@@ -99,7 +126,7 @@ class SyncRemote(private val http:GitHubHttp,repo:String,private val branch:Stri
             if(!SyncCore.allowed(p))continue
             if(e.s("type")=="tree")continue
             require(e.s("type")=="blob" && e.s("mode") in listOf("100644","100755")){"Symlinks and submodules are not supported: "+p}
-            require(e.l("size")<=SyncCore.MAX_FILE){"Remote file exceeds 20 MiB: "+p}
+            require(e.l("size")<=SyncCore.MAX_FILE){"Remote file exceeds 100 MiB: "+p}
             out[p]=checkedSha(e.s("sha"))
         }
         SyncCore.validatePaths(out.keys)
@@ -109,17 +136,21 @@ class SyncRemote(private val http:GitHubHttp,repo:String,private val branch:Stri
         val o=req("GET","/git/blobs/"+checkedSha(sha))
         require(o.s("encoding")=="base64")
         val data=Base64.getMimeDecoder().decode(o.s("content")?:error("Missing blob."))
-        require(data.size<=SyncCore.MAX_FILE && SyncCore.sha(data)==sha){"Blob verification failed."}
+        require(data.size<=SyncCore.SELECTIVE_MAX_FILE && SyncCore.sha(data)==sha){"Blob verification failed."}
         require(!data.take(64).toByteArray().toString(Charsets.UTF_8).startsWith("version https://git-lfs.github.com/spec/v1")){"Git LFS objects are not supported."};return data
     }
-    suspend fun archive(snapshot:RemoteSyncSnapshot):ByteArray {
+    suspend fun archive(snapshot:RemoteSyncSnapshot,dest:File) {
         verifyPrivate()
-        // The API redirects to a temporary codeload URL; existing transport strips
-        // authorization on cross-origin redirects.
-        val r=http.send("GET",http.policy.apiBase+root+"/zipball/"+checkedSha(snapshot.head),
-            maxBytes=64*1024*1024)
-        require(r.code in 200..299){"ZIP download failed."}
-        return r.body
+        http.download(http.policy.apiBase+root+"/zipball/"+checkedSha(snapshot.head),ACCEPT_OCTET){input,length,check->
+            require(length<=SyncCore.MAX_ZIP){"ZIP exceeds 1 GiB."}
+            var total=0L
+            FileOutputStream(dest).use{out->
+                val buf=ByteArray(65536)
+                while(true){check();val n=input.read(buf);if(n<0)break;total+=n;require(total<=SyncCore.MAX_ZIP){"ZIP exceeds 1 GiB."};out.write(buf,0,n)}
+                out.fd.sync()
+            }
+            require(length<0||total==length){"Incomplete ZIP download."}
+        }
     }
     suspend fun push(snapshot:RemoteSyncSnapshot,changes:List<SyncChange>,local:SyncLocal):String {
         verifyPrivate();require(head()==snapshot.head){"Branch changed. Preview again."}
@@ -196,6 +227,11 @@ class SyncEngine(ctx:Context,account:String,uri:Uri,repo:String,branch:String,ht
         require(rows.isNotEmpty()){"Project files already match."}
         return applyRows(p,SyncDirection.PULL,rows,archiveMode=true)
     }
+    suspend fun applyAutomatic(p:SyncPreview):Int {
+        val rows=SyncCore.automaticRows(p.changes)
+        if(rows.isEmpty())return 0
+        return applyRows(p,SyncDirection.PULL,rows,archiveMode=true)
+    }
     suspend fun copyUpdates(p:SyncPreview,selected:Set<String>):Int =
         applyRows(p,SyncDirection.PULL,SyncCore.copyRows(p.changes,selected))
     suspend fun apply(p:SyncPreview,direction:SyncDirection):Int{
@@ -223,19 +259,19 @@ class SyncEngine(ctx:Context,account:String,uri:Uri,repo:String,branch:String,ht
             val temp=withContext(Dispatchers.IO){File(dir,"stage-"+UUID.randomUUID()).also{require(it.mkdir())}}
             try{
                 if(archiveMode){
-                    val zip=remote.archive(p.remote)
-                    withContext(Dispatchers.IO){SyncArchive.stage(zip,p.remote.files,rows,temp)}
+                    val zip=File(temp,"snapshot.zip")
+                    remote.archive(p.remote,zip)
+                    withContext(Dispatchers.IO){SyncArchive.stage(zip,p.remote.files,rows,temp);require(zip.delete()){"Cannot remove temporary ZIP."}}
                 }
                 var total=0L
                 for((i,c) in rows.withIndex()){
                     val new=if(archiveMode)null else c.remote?.let{remote.blob(it)}
                     withContext(Dispatchers.IO){
-                        val old=local.read(c.path)
-                        require(old?.let(SyncCore::sha)==c.local){"Local file changed."}
+                        val old=File(temp,"old-"+i)
+                        require(local.copyTo(c.path,old)==c.local){"Local file changed."}
                         val staged=File(temp,"new-"+i)
-                        total+=(old?.size?:0)+(if(archiveMode)staged.length() else (new?.size?:0).toLong())
-                        require(total<=256L*1024*1024){"Update exceeds the 256 MiB staging limit."}
-                        if(old!=null)FileOutputStream(File(temp,"old-"+i)).use{it.write(old);it.fd.sync()}
+                        total+=old.length()+(if(archiveMode)staged.length() else (new?.size?:0).toLong())
+                        require(total<=SyncCore.MAX_STAGE){"Update exceeds the 2 GiB staging limit."}
                         if(new!=null)FileOutputStream(staged).use{it.write(new);it.fd.sync()}
                     }
                 }
@@ -249,13 +285,13 @@ class SyncEngine(ctx:Context,account:String,uri:Uri,repo:String,branch:String,ht
                     val oldBase=Properties();p.base.forEach{(k,v)->oldBase.setProperty(k,v)};FileOutputStream(File(temp,"baseline")).use{oldBase.store(it,"Previous baseline");it.fd.sync()}
                     require(temp.renameTo(pending)){"Cannot finalize recovery backup."}
                     rows.forEachIndexed{i,c->
-                        require(local.read(c.path)?.let(SyncCore::sha)==c.local){"Local file changed; recovery backup retained."}
-                        val bytes=c.remote?.let{File(pending,"new-"+i).readBytes()}
-                        require(bytes?.let(SyncCore::sha)==c.remote){"Staged file verification failed."}
-                        local.put(c.path,bytes)
+                        require(local.hash(c.path)==c.local){"Local file changed; recovery backup retained."}
+                        val source=c.remote?.let{File(pending,"new-"+i)}
+                        require(source?.let(SyncCore::sha)==c.remote){"Staged file verification failed."}
+                        local.putFrom(c.path,source)
                     }
                     // Verify the whole selected update before marking it complete.
-                    rows.forEach{c->require(local.read(c.path)?.let(SyncCore::sha)==c.remote){"Final verification failed: "+c.path}}
+                    rows.forEach{c->require(local.hash(c.path)==c.remote){"Final verification failed: "+c.path}}
                     saveBase(SyncCore.nextBase(p.base,p.local,p.remote.files,rows))
                     FileOutputStream(File(pending,"complete")).use{it.write(1);it.fd.sync()}
                 }
@@ -272,12 +308,12 @@ class SyncEngine(ctx:Context,account:String,uri:Uri,repo:String,branch:String,ht
         val n=j.getProperty("count").toInt();require(n in 1..SyncCore.MAX_FILES)
         for(i in 0 until n){
             val path=j.getProperty("path."+i);val old=j.getProperty("old."+i).ifEmpty{null};val new=j.getProperty("new."+i).ifEmpty{null}
-            require(local.read(path)?.let(SyncCore::sha) in listOf(old,new)){"File changed since pull: "+path}
-            if(old!=null)require(SyncCore.sha(File(pending,"old-"+i).readBytes())==old){"Backup is damaged."}
+            require(local.hash(path) in listOf(old,new)){"File changed since pull: "+path}
+            if(old!=null)require(SyncCore.sha(File(pending,"old-"+i))==old){"Backup is damaged."}
         }
         for(i in 0 until n){
             val path=j.getProperty("path."+i);val old=j.getProperty("old."+i).ifEmpty{null}
-            if(local.read(path)?.let(SyncCore::sha)!=old)local.put(path,old?.let{File(pending,"old-"+i).readBytes()})
+            if(local.hash(path)!=old)local.putFrom(path,old?.let{File(pending,"old-"+i)})
         }
         val p=Properties();File(pending,"baseline").inputStream().use{p.load(it)}
         saveBase(p.stringPropertyNames().associateWith{checkedSha(p.getProperty(it))})

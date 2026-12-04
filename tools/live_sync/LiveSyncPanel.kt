@@ -9,7 +9,8 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import com.lomipe.devhub.core.*
-import kotlinx.coroutines.delay
+import android.provider.Settings
+import com.lomipe.devhub.core.SyncMonitorService
 
 @Composable
 fun LiveSyncPanel(vm:AppViewModel,initialRepo:String?){
@@ -25,9 +26,13 @@ fun LiveSyncPanel(vm:AppViewModel,initialRepo:String?){
     var recovery by remember {mutableStateOf(false)}
     var archived by remember {mutableIntStateOf(0)}
     var auto by remember {mutableStateOf(false)}
+    var autoApprove by remember {mutableStateOf(false)}
+    var bubble by remember {mutableStateOf(false)}
+    var wifiOnly by remember {mutableStateOf(false)}
+    val monitor by SyncMonitorService.state.collectAsState()
     var confirm by remember {mutableStateOf("")}
     var selected by remember {mutableStateOf<Set<String>>(emptySet())}
-    val ready=vm.busy==0
+    val ready=vm.busy==0 && !monitor.running
     fun engine():SyncEngine{
         check(vm.login==account)
         return SyncEngine(vm.ctx,account,requireNotNull(uri),repo.trim(),branch.trim(),vm.api().http)
@@ -54,6 +59,33 @@ fun LiveSyncPanel(vm:AppViewModel,initialRepo:String?){
         }catch(ex:kotlinx.coroutines.CancellationException){throw ex}catch(ex:Exception){status=errText(ex)}}
     },enabled=ready&&linked){Text("Preview clone / sync")}
     if(status.isNotBlank())Note(status)
+    H("Automatic sync")
+    Note("Checks the selected branch every five seconds during a user-started monitoring session. Downloads only when a new commit appears. Android or GitHub may suspend or slow checks.")
+    if(monitor.running){
+        Note(monitor.message)
+        OutlinedButton(onClick={vm.ctx.stopService(Intent(vm.ctx,SyncMonitorService::class.java))}){Text("Stop automatic sync")}
+    }else{
+        if(monitor.message.isNotBlank())Note(monitor.message)
+        Row(verticalAlignment=androidx.compose.ui.Alignment.CenterVertically){
+            Checkbox(checked=autoApprove,onCheckedChange={autoApprove=it},enabled=ready)
+            Text("Automatically approve safe updates")
+        }
+        Note("Auto-approve copies incoming files only when there is no conflict, never pushes or deletes local files, and stops for recovery. Save and close Godot before enabling automatic writes. The app cannot detect unsaved editor work.")
+        Row(verticalAlignment=androidx.compose.ui.Alignment.CenterVertically){
+            Checkbox(checked=bubble,onCheckedChange={bubble=it},enabled=ready)
+            Text("Show floating MaxRepo bubble")
+        }
+        if(bubble&&!Settings.canDrawOverlays(vm.ctx)){
+            OutlinedButton(onClick={vm.ctx.startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION,Uri.parse("package:"+vm.ctx.packageName)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))}){Text("Grant floating bubble permission")}
+        }
+        Row(verticalAlignment=androidx.compose.ui.Alignment.CenterVertically){
+            Checkbox(checked=wifiOnly,onCheckedChange={wifiOnly=it},enabled=ready)
+            Text("Wi-Fi only")
+        }
+        Button(onClick={confirm="Start monitor"},enabled=ready&&linked){
+            Text(if(autoApprove)"Start 5-second auto-approve sync" else "Start 5-second monitoring")
+        }
+    }
     if(backup){
         Note(if(recovery)"Previous update needs review. Keep the recovery backup and continue, or restore it first." else "Last update verified. Its backup will be archived automatically during the next update.")
         OutlinedButton(onClick={confirm="Restore"},enabled=ready){Text("Restore last update")}
@@ -89,19 +121,12 @@ fun LiveSyncPanel(vm:AppViewModel,initialRepo:String?){
         if(conflicts>0)Note("Conflicting files are skipped by default. You can still copy other updates.")
         Button(onClick={confirm="Copy"},enabled=ready&&selected.isNotEmpty()&&!recovery){Text(if(p.local.isEmpty())"Clone into folder" else "Copy selected updates ("+selected.size+")")}
         OutlinedButton(onClick={confirm="Push"},enabled=ready&&conflicts==0&&pushes>0&&!backup&&p.changes.size<=150){Text("Push changes")}
-        Row{Checkbox(checked=auto,onCheckedChange={auto=it},enabled=ready);Text("Check branch updates while this screen is open")}
-    }
-    LaunchedEffect(auto,p?.remote?.head,repo,branch,uri){
-        if(auto&&p!=null){
-            while(true){delay(60000);if(vm.busy==0&&vm.login==account){
-                try{if(engine().head()!=p.remote.head){status="New remote commit detected. Preview again.";preview=null;auto=false;break}}
-                catch(e:kotlinx.coroutines.CancellationException){throw e}catch(e:Exception){status="Update check failed.";auto=false;break}
-            }}
-        }
+
     }
     if(confirm.isNotEmpty()){
         val action=confirm
         AlertDialog(onDismissRequest={confirm=""},title={Text(action+" project changes?")},text={Text(when(action){
+            "Start monitor"->if(autoApprove)"Start automatic ZIP updates on this folder without individual approval? Save and close Godot before enabling; stop monitoring before editing. Conflicts, interrupted updates or rate limits pause the session. Backups are mandatory." else "Start a five-second update check with a visible notification? No files will be changed automatically."
             "Push"->"Upload all reviewed outgoing files, including deletions, to the selected private repository. Check that no secrets are included."
             "Copy"->"Copy "+selected.size+" selected remote files into this folder. Replace "+p?.changes.orEmpty().count{it.path in selected && it.direction==SyncDirection.CONFLICT}+" explicitly selected conflicting files. No remote deletions will be applied; local-only files stay. A backup will be staged first. Close Godot before continuing."
             "ZIP update"->"Download the selected commit as a ZIP and replace all "+(p?.let{SyncCore.archiveRows(it.local,it.remote.files).size}?:0)+" differing tracked files in the selected folder, including local edits. Local-only files are not removed. Backups are kept. Close Godot and confirm that this is the correct project."
@@ -112,7 +137,19 @@ fun LiveSyncPanel(vm:AppViewModel,initialRepo:String?){
             else->"Permanently discard the last pull recovery backup."
         })},confirmButton={TextButton(onClick={
             confirm="";auto=false;val old=preview;val chosen=selected.toSet()
-            vm.op{try{
+            if(action=="Start monitor"){
+                try{
+                    val folder=requireNotNull(uri)
+                    prefs.edit().putString("repo",repo.trim()).putString("branch",branch.trim()).putString("folder",folder.toString()).apply()
+                    val i=Intent(vm.ctx,SyncMonitorService::class.java)
+                        .putExtra("account",account).putExtra("repo",repo.trim()).putExtra("branch",branch.trim())
+                        .putExtra("folder",folder.toString()).putExtra("approve",autoApprove)
+                        .putExtra("bubble",bubble).putExtra("wifi",wifiOnly)
+                    vm.ctx.startForegroundService(i)
+                    preview=null
+                    status="Starting monitoring session."
+                }catch(ex:Exception){status=errText(ex)}
+            }else vm.op{try{
                 val e=engine()
                 status=when(action){
                     "Copy"->"Copied "+e.copyUpdates(requireNotNull(old),chosen)+" files. Local-only and unselected files were preserved."
@@ -135,5 +172,5 @@ fun LiveSyncPanel(vm:AppViewModel,initialRepo:String?){
         // Clear the binding; do not revoke a URI permission that another MaxRepo tool might share.
         prefs.edit().clear().apply();uri=null;invalidate()
     },enabled=ready&&uri!=null){Text("Forget connection")}
-    Note("Limits: 64 MiB ZIP download, 20 MiB per file, 5,000 files, 150 selective changes, 256 MiB expanded/staged update. Git LFS, submodules, automatic merges and background writes are not supported. Hidden/cache and common credential paths are excluded; review every upload.")
+    Note("ZIP mode: 1 GiB download, 100 MiB per file, 5,000 files, 2 GiB staging. Selective blob transfers retain a 20 MiB/file limit. Git LFS, submodules and automatic merges are not supported. Hidden/cache and common credential paths are excluded; review every upload.")
 }
