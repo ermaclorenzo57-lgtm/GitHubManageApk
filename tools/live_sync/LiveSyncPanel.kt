@@ -22,6 +22,8 @@ fun LiveSyncPanel(vm:AppViewModel,initialRepo:String?){
     var preview by remember {mutableStateOf<SyncPreview?>(null)}
     var status by remember {mutableStateOf("")}
     var backup by remember {mutableStateOf(false)}
+    var recovery by remember {mutableStateOf(false)}
+    var archived by remember {mutableIntStateOf(0)}
     var auto by remember {mutableStateOf(false)}
     var confirm by remember {mutableStateOf("")}
     var selected by remember {mutableStateOf<Set<String>>(emptySet())}
@@ -30,7 +32,7 @@ fun LiveSyncPanel(vm:AppViewModel,initialRepo:String?){
         check(vm.login==account)
         return SyncEngine(vm.ctx,account,requireNotNull(uri),repo.trim(),branch.trim(),vm.api().http)
     }
-    fun invalidate(){preview=null;selected=emptySet();backup=false;auto=false;status=""}
+    fun invalidate(){preview=null;selected=emptySet();backup=false;recovery=false;archived=0;auto=false;status=""}
     val picker=rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()){selected->
         if(selected!=null){
             try{vm.ctx.contentResolver.takePersistableUriPermission(selected,Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION);uri=selected;invalidate()}
@@ -46,18 +48,32 @@ fun LiveSyncPanel(vm:AppViewModel,initialRepo:String?){
     val linked=uri!=null&&repo.isNotBlank()&&branch.isNotBlank()
     Button(onClick={
         vm.op{preview=null;status="Checking project…";try{
-            val e=engine();backup=e.hasBackup();val p=e.preview();preview=p;selected=SyncCore.defaultCopyPaths(p.changes.take(150))
+            val e=engine();backup=e.hasBackup();recovery=e.needsRecovery();archived=e.archivedCount();val p=e.preview();preview=p;selected=SyncCore.defaultCopyPaths(p.changes.take(150))
             prefs.edit().putString("repo",repo.trim()).putString("branch",branch.trim()).putString("folder",uri.toString()).apply()
             status="Preview ready."
         }catch(ex:kotlinx.coroutines.CancellationException){throw ex}catch(ex:Exception){status=errText(ex)}}
     },enabled=ready&&linked){Text("Preview clone / sync")}
     if(status.isNotBlank())Note(status)
+    if(backup){
+        Note(if(recovery)"Previous update needs review. Keep the recovery backup and continue, or restore it first." else "Last update verified. Its backup will be archived automatically during the next update.")
+        OutlinedButton(onClick={confirm="Restore"},enabled=ready){Text("Restore last update")}
+        OutlinedButton(onClick={confirm="Keep"},enabled=ready){Text("Keep backup and continue")}
+        OutlinedButton(onClick={confirm="Discard"},enabled=ready){Text("Discard last backup")}
+    }
+    if(archived>0){
+        Note("Archived recovery backups: "+archived)
+        OutlinedButton(onClick={confirm="Restore archived"},enabled=ready&&!backup){Text("Restore newest archived backup")}
+        OutlinedButton(onClick={confirm="Remove oldest"},enabled=ready){Text("Remove oldest archived backup")}
+    }
     val p=preview
     if(p!=null){
         val conflicts=p.changes.count{it.direction==SyncDirection.CONFLICT}
         val pulls=p.changes.count{it.direction==SyncDirection.PULL}
         val pushes=p.changes.count{it.direction==SyncDirection.PUSH}
+        val archiveRows=SyncCore.archiveRows(p.local,p.remote.files)
         Note("Incoming: "+pulls+" · Outgoing: "+pushes+" · Conflicts: "+conflicts)
+        Button(onClick={confirm="ZIP update"},enabled=ready&&!recovery&&archiveRows.isNotEmpty(),modifier=Modifier.fillMaxWidth()){Text("Download ZIP and update folder ("+archiveRows.size+")")}
+        Note("ZIP update replaces all differing files from this remote commit together, including local edits to matching files. Local-only files stay. Close Godot first.")
         p.changes.take(150).forEach{c->
             if(c.remote!=null && c.direction!=SyncDirection.PUSH){
                 Row(Modifier.fillMaxWidth(),verticalAlignment=androidx.compose.ui.Alignment.CenterVertically){
@@ -71,14 +87,9 @@ fun LiveSyncPanel(vm:AppViewModel,initialRepo:String?){
         }
         if(p.changes.size>150)Note("Showing first 150 changes. Copy selected files in batches, then preview again.")
         if(conflicts>0)Note("Conflicting files are skipped by default. You can still copy other updates.")
-        Button(onClick={confirm="Copy"},enabled=ready&&selected.isNotEmpty()&&!backup){Text(if(p.local.isEmpty())"Clone into folder" else "Copy selected updates ("+selected.size+")")}
+        Button(onClick={confirm="Copy"},enabled=ready&&selected.isNotEmpty()&&!recovery){Text(if(p.local.isEmpty())"Clone into folder" else "Copy selected updates ("+selected.size+")")}
         OutlinedButton(onClick={confirm="Push"},enabled=ready&&conflicts==0&&pushes>0&&!backup&&p.changes.size<=150){Text("Push changes")}
         Row{Checkbox(checked=auto,onCheckedChange={auto=it},enabled=ready);Text("Check branch updates while this screen is open")}
-    }
-    if(backup){
-        Note("A local recovery backup is available. Restore it or discard it after checking the project before another sync.")
-        OutlinedButton(onClick={confirm="Restore"},enabled=ready){Text("Restore last pull")}
-        OutlinedButton(onClick={confirm="Discard"},enabled=ready){Text("Discard backup")}
     }
     LaunchedEffect(auto,p?.remote?.head,repo,branch,uri){
         if(auto&&p!=null){
@@ -93,7 +104,11 @@ fun LiveSyncPanel(vm:AppViewModel,initialRepo:String?){
         AlertDialog(onDismissRequest={confirm=""},title={Text(action+" project changes?")},text={Text(when(action){
             "Push"->"Upload all reviewed outgoing files, including deletions, to the selected private repository. Check that no secrets are included."
             "Copy"->"Copy "+selected.size+" selected remote files into this folder. Replace "+p?.changes.orEmpty().count{it.path in selected && it.direction==SyncDirection.CONFLICT}+" explicitly selected conflicting files. No remote deletions will be applied; local-only files stay. A backup will be staged first. Close Godot before continuing."
-            "Restore"->"Restore local files from the last pull if they have not changed since then."
+            "ZIP update"->"Download the selected commit as a ZIP and replace all "+(p?.let{SyncCore.archiveRows(it.local,it.remote.files).size}?:0)+" differing tracked files in the selected folder, including local edits. Local-only files are not removed. Backups are kept. Close Godot and confirm that this is the correct project."
+            "Restore"->"Restore local files from the last update if they have not changed since then."
+            "Keep"->"Keep the previous recovery backup in private history and allow further updates. This does not change project files."
+            "Restore archived"->"Restore the newest archived backup if current files match its expected state."
+            "Remove oldest"->"Permanently remove the oldest archived recovery backup."
             else->"Permanently discard the last pull recovery backup."
         })},confirmButton={TextButton(onClick={
             confirm="";auto=false;val old=preview;val chosen=selected.toSet()
@@ -102,16 +117,23 @@ fun LiveSyncPanel(vm:AppViewModel,initialRepo:String?){
                 status=when(action){
                     "Copy"->"Copied "+e.copyUpdates(requireNotNull(old),chosen)+" files. Local-only and unselected files were preserved."
                     "Push"->"Committed "+e.apply(requireNotNull(old),SyncDirection.PUSH)+" outgoing changes."
+                    "ZIP update"->"ZIP applied: "+e.applyArchive(requireNotNull(old))+" files copied and verified."
                     "Restore"->{e.restore();"Restored local files."}
+                    "Keep"->{e.keepBackupAndContinue();"Previous backup archived. Preview again."}
+                    "Restore archived"->{e.restoreArchived();"Archived backup restored."}
+                    "Remove oldest"->{e.forgetOldestBackup();"Oldest archived backup removed."}
                     else->{e.discardBackup();"Recovery backup discarded."}
                 }
-                preview=null;backup=e.hasBackup()
-            }catch(ex:kotlinx.coroutines.CancellationException){throw ex}catch(ex:Exception){status=errText(ex);preview=null;backup=try{engine().hasBackup()}catch(_:Exception){false}}}
+                preview=null;backup=e.hasBackup();recovery=e.needsRecovery();archived=e.archivedCount()
+            }catch(ex:kotlinx.coroutines.CancellationException){throw ex}catch(ex:Exception){
+                status=errText(ex);preview=null
+                try{val e=engine();backup=e.hasBackup();recovery=e.needsRecovery();archived=e.archivedCount()}catch(_:Exception){backup=false;recovery=true}
+            }}
         }){Text(action)}},dismissButton={TextButton(onClick={confirm=""}){Text("Cancel")}})
     }
     OutlinedButton(onClick={
         // Clear the binding; do not revoke a URI permission that another MaxRepo tool might share.
         prefs.edit().clear().apply();uri=null;invalidate()
     },enabled=ready&&uri!=null){Text("Forget connection")}
-    Note("Limits: 20 MiB per file, 5,000 files, 150 reviewed changes per operation, 256 MiB pull staging. Git LFS, submodules, automatic merges and background writes are not supported. Hidden/cache and common credential paths are excluded; review every upload.")
+    Note("Limits: 64 MiB ZIP download, 20 MiB per file, 5,000 files, 150 selective changes, 256 MiB expanded/staged update. Git LFS, submodules, automatic merges and background writes are not supported. Hidden/cache and common credential paths are excluded; review every upload.")
 }

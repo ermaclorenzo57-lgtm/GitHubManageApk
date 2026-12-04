@@ -45,6 +45,10 @@ object SyncCore {
         require(selected.all{p->candidates.any{it.path==p}}){"Invalid copy selection."}
         return candidates.filter{it.path in selected}.map{it.copy(direction=SyncDirection.PULL)}
     }
+    // ZIP mode uses the complete remote snapshot, including locally changed files.
+    // Local-only files are never deleted by this operation.
+    fun archiveRows(local:Map<String,String>,remote:Map<String,String>):List<SyncChange> =
+        remote.keys.sorted().filter{local[it]!=remote[it]}.map{SyncChange(it,local[it],remote[it],SyncDirection.PULL)}
     fun nextBase(base:Map<String,String>,local:Map<String,String>,remote:Map<String,String>,applied:List<SyncChange>):Map<String,String> {
         val out=base.toMutableMap()
         fun put(p:String,v:String?){if(v==null)out.remove(p) else out[p]=v}

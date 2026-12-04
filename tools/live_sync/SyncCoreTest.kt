@@ -38,6 +38,13 @@ class SyncCoreTest {
         assertEquals(setOf("new"),SyncCore.defaultCopyPaths(changes))
         for(path in listOf("gone","local")){try{SyncCore.copyRows(changes,setOf(path));fail("Invalid selection")}catch(_:IllegalArgumentException){}}
     }
+    @Test fun archiveReplacesMatchingFilesWithoutDeletingLocalOnly(){
+        val l=mapOf("main.gd" to "old","main.tscn" to "edited","main.gd.uid" to "local","project.godot" to "old")
+        val r=mapOf("main.gd" to "new","main.tscn" to "new","project.godot" to "old")
+        val rows=SyncCore.archiveRows(l,r)
+        assertEquals(listOf("main.gd","main.tscn"),rows.map{it.path})
+        assertTrue(rows.all{it.direction==SyncDirection.PULL})
+    }
     @Test fun exclusions(){
         listOf("../x","a/.git/config","a/.godot/cache","a/.env","/root","a\\b",".github/workflows/a.yml","a/private.pem","export_presets.cfg").forEach{assertFalse(it,SyncCore.allowed(it))}
         listOf("project.godot","scenes/main.tscn","assets/hero.glb",".gdignore").forEach{assertTrue(it,SyncCore.allowed(it))}

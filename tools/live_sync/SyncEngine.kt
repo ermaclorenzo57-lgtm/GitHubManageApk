@@ -112,6 +112,15 @@ class SyncRemote(private val http:GitHubHttp,repo:String,private val branch:Stri
         require(data.size<=SyncCore.MAX_FILE && SyncCore.sha(data)==sha){"Blob verification failed."}
         require(!data.take(64).toByteArray().toString(Charsets.UTF_8).startsWith("version https://git-lfs.github.com/spec/v1")){"Git LFS objects are not supported."};return data
     }
+    suspend fun archive(snapshot:RemoteSyncSnapshot):ByteArray {
+        verifyPrivate()
+        // The API redirects to a temporary codeload URL; existing transport strips
+        // authorization on cross-origin redirects.
+        val r=http.send("GET",http.policy.apiBase+root+"/zipball/"+checkedSha(snapshot.head),
+            maxBytes=64*1024*1024)
+        require(r.code in 200..299){"ZIP download failed."}
+        return r.body
+    }
     suspend fun push(snapshot:RemoteSyncSnapshot,changes:List<SyncChange>,local:SyncLocal):String {
         verifyPrivate();require(head()==snapshot.head){"Branch changed. Preview again."}
         val rows=ArrayList<JObj>()
@@ -139,6 +148,31 @@ class SyncEngine(ctx:Context,account:String,uri:Uri,repo:String,branch:String,ht
     private val dir=File(ctx.filesDir,"live-sync/"+key).also{it.mkdirs()}
     private val baseline=AtomicFile(File(dir,"baseline.properties"))
     private val pending=File(dir,"last-pull")
+    private val history=File(dir,"history")
+    private fun completed()=File(pending,"complete").isFile
+    private fun archived():List<File> = history.listFiles()?.filter{it.isDirectory && File(it,"journal").isFile}
+        ?.sortedByDescending{it.name}.orEmpty()
+    private fun archiveBackup(){
+        if(!pending.exists())return
+        require(history.isDirectory||history.mkdirs()){"Cannot create backup history."}
+        require(archived().size<10){"Ten archived backups retained. Restore or remove a backup before continuing."}
+        require(pending.renameTo(File(history,System.currentTimeMillis().toString()+"-"+UUID.randomUUID()))){"Cannot archive previous backup."}
+    }
+    suspend fun needsRecovery()=withContext(Dispatchers.IO){pending.isDirectory&&!completed()}
+    suspend fun archivedCount()=withContext(Dispatchers.IO){archived().size}
+    suspend fun keepBackupAndContinue()=withContext(Dispatchers.IO){require(pending.isDirectory);archiveBackup()}
+    suspend fun forgetOldestBackup()=withContext(Dispatchers.IO){
+        val oldest=archived().lastOrNull()?:error("No archived backup.")
+        require(oldest.deleteRecursively()){"Cannot remove oldest backup."}
+    }
+    suspend fun restoreArchived() {
+        withContext(Dispatchers.IO){
+            require(!pending.exists()){"Resolve the latest backup first."}
+            val last=archived().firstOrNull()?:error("No archived backup.")
+            require(last.renameTo(pending)){"Cannot open archived backup."}
+        }
+        restore()
+    }
     private fun base():Map<String,String>{
         if(!baseline.baseFile.exists()&&!File(baseline.baseFile.path+".bak").exists())return emptyMap()
         val p=Properties();baseline.openRead().use{p.load(it)}
@@ -157,6 +191,11 @@ class SyncEngine(ctx:Context,account:String,uri:Uri,repo:String,branch:String,ht
         require("project.godot" in r.files || "project.godot" in l){"Select a Godot project or clone a repository containing project.godot."}
         return SyncPreview(b,l,r,SyncCore.plan(b,l,r.files))
     }
+    suspend fun applyArchive(p:SyncPreview):Int {
+        val rows=SyncCore.archiveRows(p.local,p.remote.files)
+        require(rows.isNotEmpty()){"Project files already match."}
+        return applyRows(p,SyncDirection.PULL,rows,archiveMode=true)
+    }
     suspend fun copyUpdates(p:SyncPreview,selected:Set<String>):Int =
         applyRows(p,SyncDirection.PULL,SyncCore.copyRows(p.changes,selected))
     suspend fun apply(p:SyncPreview,direction:SyncDirection):Int{
@@ -164,8 +203,8 @@ class SyncEngine(ctx:Context,account:String,uri:Uri,repo:String,branch:String,ht
         require(p.changes.none{it.direction==SyncDirection.CONFLICT}){"Resolve conflicts before applying changes."}
         return applyRows(p,direction,p.changes.filter{it.direction==direction})
     }
-    private suspend fun applyRows(p:SyncPreview,direction:SyncDirection,rows:List<SyncChange>):Int{
-        require(rows.isNotEmpty() && rows.size<=150){"Choose between 1 and 150 files."}
+    private suspend fun applyRows(p:SyncPreview,direction:SyncDirection,rows:List<SyncChange>,archiveMode:Boolean=false):Int{
+        require(rows.isNotEmpty() && rows.size<=(if(archiveMode)SyncCore.MAX_FILES else 150)){"Too many files for this update mode."}
         require(rows.all{it.direction==direction})
         require(remote.head()==p.remote.head){"Remote changed. Preview again."}
         withContext(Dispatchers.IO){require(local.scan()==p.local && base()==p.base){"Local files or baseline changed. Preview again."}}
@@ -175,19 +214,29 @@ class SyncEngine(ctx:Context,account:String,uri:Uri,repo:String,branch:String,ht
         SyncCore.validatePaths(target.keys)
         if(direction==SyncDirection.PUSH)remote.push(p.remote,rows,local) else {
             // Stage complete recovery data before touching project files.
-            require(!pending.exists()){"Restore or discard the previous pull backup before another pull."}
+            withContext(Dispatchers.IO){
+                if(pending.exists()){
+                    require(completed()){"Previous update needs review. Restore it or keep its backup and continue."}
+                    archiveBackup()
+                }
+            }
             val temp=withContext(Dispatchers.IO){File(dir,"stage-"+UUID.randomUUID()).also{require(it.mkdir())}}
             try{
+                if(archiveMode){
+                    val zip=remote.archive(p.remote)
+                    withContext(Dispatchers.IO){SyncArchive.stage(zip,p.remote.files,rows,temp)}
+                }
                 var total=0L
                 for((i,c) in rows.withIndex()){
-                    val new=c.remote?.let{remote.blob(it)}
+                    val new=if(archiveMode)null else c.remote?.let{remote.blob(it)}
                     withContext(Dispatchers.IO){
                         val old=local.read(c.path)
                         require(old?.let(SyncCore::sha)==c.local){"Local file changed."}
-                        total+=(old?.size?:0)+(new?.size?:0)
-                        require(total<=256L*1024*1024){"Pull exceeds the 256 MiB staging limit."}
-                        if(old!=null)File(temp,"old-"+i).writeBytes(old)
-                        if(new!=null)File(temp,"new-"+i).writeBytes(new)
+                        val staged=File(temp,"new-"+i)
+                        total+=(old?.size?:0)+(if(archiveMode)staged.length() else (new?.size?:0).toLong())
+                        require(total<=256L*1024*1024){"Update exceeds the 256 MiB staging limit."}
+                        if(old!=null)FileOutputStream(File(temp,"old-"+i)).use{it.write(old);it.fd.sync()}
+                        if(new!=null)FileOutputStream(staged).use{it.write(new);it.fd.sync()}
                     }
                 }
                 require(remote.head()==p.remote.head){"Remote changed. Preview again."}
@@ -196,17 +245,23 @@ class SyncEngine(ctx:Context,account:String,uri:Uri,repo:String,branch:String,ht
                     val journal=Properties()
                     journal.setProperty("count",rows.size.toString())
                     rows.forEachIndexed{i,c->journal.setProperty("path."+i,c.path);journal.setProperty("old."+i,c.local?:"");journal.setProperty("new."+i,c.remote?:"")}
-                    File(temp,"journal").outputStream().use{journal.store(it,"Pull recovery")}
-                    val oldBase=Properties();p.base.forEach{(k,v)->oldBase.setProperty(k,v)};File(temp,"baseline").outputStream().use{oldBase.store(it,"Previous baseline")}
+                    FileOutputStream(File(temp,"journal")).use{journal.store(it,"Pull recovery");it.fd.sync()}
+                    val oldBase=Properties();p.base.forEach{(k,v)->oldBase.setProperty(k,v)};FileOutputStream(File(temp,"baseline")).use{oldBase.store(it,"Previous baseline");it.fd.sync()}
                     require(temp.renameTo(pending)){"Cannot finalize recovery backup."}
                     rows.forEachIndexed{i,c->
                         require(local.read(c.path)?.let(SyncCore::sha)==c.local){"Local file changed; recovery backup retained."}
-                        local.put(c.path,c.remote?.let{File(pending,"new-"+i).readBytes()})
+                        val bytes=c.remote?.let{File(pending,"new-"+i).readBytes()}
+                        require(bytes?.let(SyncCore::sha)==c.remote){"Staged file verification failed."}
+                        local.put(c.path,bytes)
                     }
+                    // Verify the whole selected update before marking it complete.
+                    rows.forEach{c->require(local.read(c.path)?.let(SyncCore::sha)==c.remote){"Final verification failed: "+c.path}}
+                    saveBase(SyncCore.nextBase(p.base,p.local,p.remote.files,rows))
+                    FileOutputStream(File(pending,"complete")).use{it.write(1);it.fd.sync()}
                 }
             }finally{withContext(kotlinx.coroutines.NonCancellable+Dispatchers.IO){if(temp.exists())temp.deleteRecursively()}}
         }
-        withContext(Dispatchers.IO){saveBase(SyncCore.nextBase(p.base,p.local,p.remote.files,rows))}
+        if(direction==SyncDirection.PUSH)withContext(Dispatchers.IO){saveBase(SyncCore.nextBase(p.base,p.local,p.remote.files,rows))}
         return rows.size
     }
     suspend fun hasBackup()=withContext(Dispatchers.IO){pending.isDirectory}

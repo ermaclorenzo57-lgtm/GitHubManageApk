@@ -12,3 +12,6 @@ Testing: planner JVM tests added. CI and device validation are required; no prod
 
 ## File-manager copy mode
 Incoming additions and updates are selected automatically. Conflicting files are not selected unless explicitly chosen. Local-only files and remote deletions are preserved. Copies keep the staged recovery backup and do not advance the baseline for skipped conflicts. Added regression tests for the potato fixture's conflict and generated UID file. Build and device results pending.
+
+## ZIP snapshot mode
+Downloads commit-pinned GitHub zipball (64 MiB compressed, 256 MiB expanded, 20 MiB/file), strips its enclosing directory, checks each permitted file against the Git tree and stages changed files privately before any destination write. Explicit confirmation replaces differing matching files including local edits, without deleting local-only files. ZIP traversal, duplicate paths, missing files, Git LFS and unsupported files fail closed. Successful backups auto-archive on the next update; unverified legacy or interrupted backups require review. History capped at ten archived backups; user may remove oldest or restore newest subject to hash checks. Unit tests added; Android and build tests pending. Production signing not changed.
