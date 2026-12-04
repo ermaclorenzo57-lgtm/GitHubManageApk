@@ -1,0 +1,52 @@
+package com.lomipe.devhub.core
+
+import java.security.MessageDigest
+import java.util.Locale
+
+enum class SyncDirection { PULL, PUSH, CONFLICT }
+data class SyncChange(val path:String,val local:String?,val remote:String?,val direction:SyncDirection)
+
+object SyncCore {
+    const val MAX_FILE = 20 * 1024 * 1024
+    const val MAX_FILES = 5000
+    private val blocked = setOf(".git",".godot",".github",".gradle",".idea",".vscode","node_modules","__pycache__","build",".ssh")
+    fun allowed(path:String):Boolean {
+        if(path.length !in 1..1024 || path.startsWith("/") || path.contains('\\') || path.any{it.code<32 || it.code==127})return false
+        return path.split('/').all { part ->
+            val p=part.lowercase(Locale.ROOT)
+            part.isNotEmpty() && part==part.trim() && part.length<=255 && p !in blocked && p!="." && p!=".." &&
+                (!p.startsWith(".") || p in setOf(".gitignore",".gdignore",".gitattributes")) &&
+                p !in setOf("local.properties","credentials.json","secrets.json","id_rsa","id_ed25519","export_credentials.cfg","export_presets.cfg") &&
+                !listOf(".pem",".key",".jks",".keystore",".p12",".pfx").any{p.endsWith(it)}
+        }
+    }
+    fun sha(bytes:ByteArray):String {
+        val d=MessageDigest.getInstance("SHA-1")
+        d.update(("blob "+bytes.size+"\u0000").toByteArray(Charsets.UTF_8))
+        return d.digest(bytes).joinToString(""){String.format(Locale.ROOT,"%02x",it.toInt() and 255)}
+    }
+    fun plan(base:Map<String,String>,local:Map<String,String>,remote:Map<String,String>):List<SyncChange> =
+        (base.keys+local.keys+remote.keys).sorted().mapNotNull { p ->
+            val b=base[p];val l=local[p];val r=remote[p]
+            when {
+                l==r -> null
+                l==b -> SyncChange(p,l,r,SyncDirection.PULL)
+                r==b -> SyncChange(p,l,r,SyncDirection.PUSH)
+                else -> SyncChange(p,l,r,SyncDirection.CONFLICT)
+            }
+        }
+    fun nextBase(base:Map<String,String>,local:Map<String,String>,remote:Map<String,String>,applied:List<SyncChange>):Map<String,String> {
+        val out=base.toMutableMap()
+        fun put(p:String,v:String?){if(v==null)out.remove(p) else out[p]=v}
+        (base.keys+local.keys+remote.keys).forEach{if(local[it]==remote[it])put(it,local[it])}
+        applied.forEach{require(it.direction!=SyncDirection.CONFLICT);put(it.path,if(it.direction==SyncDirection.PULL)it.remote else it.local)}
+        return out
+    }
+    fun validatePaths(paths:Collection<String>) {
+        require(paths.size<=MAX_FILES){"Project exceeds the 5,000-file preview limit."}
+        require(paths.all(::allowed)){"Unsupported project path."}
+        val lowered=paths.map{it.lowercase(Locale.ROOT)}.toSet()
+        require(lowered.size==paths.size){"Case-insensitive file collision."}
+        for(p in lowered){var parent=p.substringBeforeLast('/',"");while(parent.isNotEmpty()){require(parent !in lowered){"File/directory conflict."};parent=parent.substringBeforeLast('/',"")}}
+    }
+}
