@@ -46,8 +46,11 @@ class SyncLocal(private val ctx:Context,val tree:Uri) {
     private fun create(parent:Uri,name:String,mime:String):Uri{
         val uri=DocumentsContract.createDocument(resolver,parent,mime,name)?:error("Provider refused create.")
         val actual=find(parent,name)
-        if(actual?.uri!=uri){runCatching{DocumentsContract.deleteDocument(resolver,uri)};error("Provider changed the requested filename.")}
-        return uri
+        // Providers may return a plain document URI instead of its tree-scoped alias.
+        val matches=actual!=null && actual.uri.authority==uri.authority &&
+            DocumentsContract.getDocumentId(actual.uri)==DocumentsContract.getDocumentId(uri)
+        if(!matches){runCatching{DocumentsContract.deleteDocument(resolver,uri)};error("Provider did not create the exact filename: "+name)}
+        return requireNotNull(actual).uri
     }
     private fun file(path:String):Child?{val (parent,name)=locate(path,false)?:return null;return find(parent,name)?.also{require(!it.dir){"Directory blocks file."}}}
     fun read(path:String):ByteArray?=file(path)?.let{readLimited(resolver.openInputStream(it.uri)?:error("Cannot read file."))}
@@ -72,6 +75,18 @@ class SyncLocal(private val ctx:Context,val tree:Uri) {
         // A bounded disk spool supplies the exact size required for a Git blob hash.
         val tmp=File.createTempFile("sync-hash-",".tmp",ctx.cacheDir)
         try{return copyChild(child,tmp)}finally{tmp.delete()}
+    }
+    fun probe():Int{
+        val name="maxrepo-write-test-"+UUID.randomUUID()+".tmp"
+        val data="MaxRepo folder write test".toByteArray(Charsets.UTF_8)
+        require(hash(name)==null){"Probe filename already exists."}
+        try{
+            put(name,data)
+            require(hash(name)==SyncCore.sha(data)){"Folder readback failed."}
+        }finally{
+            if(hash(name)!=null)putFrom(name,null)
+        }
+        return scan().size
     }
     fun scan():Map<String,String>{
         val out=linkedMapOf<String,String>();val seen=hashSetOf<String>();var nodes=0
@@ -215,6 +230,7 @@ class SyncEngine(ctx:Context,account:String,uri:Uri,repo:String,branch:String,ht
         try{p.store(out,"MaxRepo sync baseline");baseline.finishWrite(out)}catch(e:Exception){baseline.failWrite(out);throw e}
     }
     suspend fun head()=remote.head()
+    suspend fun probeFolder()=withContext(Dispatchers.IO){local.probe()}
     suspend fun preview():SyncPreview{
         val r=remote.snapshot();val l=withContext(Dispatchers.IO){local.scan()};val b=withContext(Dispatchers.IO){
             val old=base();val updated=SyncCore.nextBase(old,l,r.files,emptyList());if(old!=updated)saveBase(updated);updated
@@ -227,7 +243,7 @@ class SyncEngine(ctx:Context,account:String,uri:Uri,repo:String,branch:String,ht
         require(rows.isNotEmpty()){"Project files already match."}
         return applyRows(p,SyncDirection.PULL,rows,archiveMode=true)
     }
-    suspend fun applyAutomatic(p:SyncPreview):Int {
+    suspend fun applyAutomatic(p:SyncPreview,onProgress:(String)->Unit={}):Int {
         require("project.godot" in p.remote.files){"ZIP overwrite requires project.godot at the repository root."}
         val rows=SyncCore.automaticRows(p.local,p.remote.files)
         if(rows.isEmpty()){
@@ -235,7 +251,7 @@ class SyncEngine(ctx:Context,account:String,uri:Uri,repo:String,branch:String,ht
             withContext(Dispatchers.IO){require(local.scan()==p.local){"Local project changed. Preview again."}}
             return 0
         }
-        return applyRows(p,SyncDirection.PULL,rows,archiveMode=true)
+        return applyRows(p,SyncDirection.PULL,rows,archiveMode=true,onProgress=onProgress)
     }
     suspend fun copyUpdates(p:SyncPreview,selected:Set<String>):Int =
         applyRows(p,SyncDirection.PULL,SyncCore.copyRows(p.changes,selected))
@@ -244,7 +260,7 @@ class SyncEngine(ctx:Context,account:String,uri:Uri,repo:String,branch:String,ht
         require(p.changes.none{it.direction==SyncDirection.CONFLICT}){"Resolve conflicts before applying changes."}
         return applyRows(p,direction,p.changes.filter{it.direction==direction})
     }
-    private suspend fun applyRows(p:SyncPreview,direction:SyncDirection,rows:List<SyncChange>,archiveMode:Boolean=false):Int{
+    private suspend fun applyRows(p:SyncPreview,direction:SyncDirection,rows:List<SyncChange>,archiveMode:Boolean=false,onProgress:(String)->Unit={}):Int{
         require(rows.isNotEmpty() && rows.size<=(if(archiveMode)SyncCore.MAX_FILES else 150)){"Too many files for this update mode."}
         require(rows.all{it.direction==direction})
         require(remote.head()==p.remote.head){"Remote changed. Preview again."}
@@ -264,10 +280,13 @@ class SyncEngine(ctx:Context,account:String,uri:Uri,repo:String,branch:String,ht
             val temp=withContext(Dispatchers.IO){File(dir,"stage-"+UUID.randomUUID()).also{require(it.mkdir())}}
             try{
                 if(archiveMode){
+                    onProgress("Downloading full ZIP "+p.remote.head.take(8)+"…")
                     val zip=File(temp,"snapshot.zip")
                     remote.archive(p.remote,zip)
+                    onProgress("ZIP downloaded ("+zip.length()+" bytes). Verifying archive…")
                     withContext(Dispatchers.IO){SyncArchive.stage(zip,p.remote.files,rows,temp);require(zip.delete()){"Cannot remove temporary ZIP."}}
                 }
+                onProgress("Preparing backup for "+rows.size+" files…")
                 var total=0L
                 for((i,c) in rows.withIndex()){
                     val new=if(archiveMode)null else c.remote?.let{remote.blob(it)}
@@ -281,6 +300,7 @@ class SyncEngine(ctx:Context,account:String,uri:Uri,repo:String,branch:String,ht
                     }
                 }
                 require(remote.head()==p.remote.head){"Remote changed. Preview again."}
+                onProgress("Writing "+rows.size+" files to selected folder and verifying…")
                 withContext(Dispatchers.IO){
                     require(local.scan()==p.local && base()==p.base){"Local project changed."}
                     val journal=Properties()
@@ -297,6 +317,10 @@ class SyncEngine(ctx:Context,account:String,uri:Uri,repo:String,branch:String,ht
                     }
                     // Verify the whole selected update before marking it complete.
                     rows.forEach{c->require(local.hash(c.path)==c.remote){"Final verification failed: "+c.path}}
+                    if(archiveMode){
+                        val actual=local.scan()
+                        require(p.remote.files.all{(path,hash)->actual[path]==hash}){"Final folder does not match the selected GitHub snapshot."}
+                    }
                     saveBase(SyncCore.nextBase(p.base,p.local,p.remote.files,rows))
                     FileOutputStream(File(pending,"complete")).use{it.write(1);it.fd.sync()}
                 }

@@ -212,7 +212,7 @@ class SyncMonitorService:Service(){
                                 val preview=engine.preview()
                                 check(Prefs(applicationContext).activeLogin==account){"Account changed."}
                                 if(wifi)require(wifiConnected()){"Wi-Fi disconnected."}
-                                val count=engine.applyAutomatic(preview)
+                                val count=engine.applyAutomatic(preview){stage->report(stage)}
                                 seen=preview.remote.head
                                 updatePending=false;working=false
                                 report(if(count==0)"Verified "+preview.remote.head.take(8)+" — local files match GitHub." else "Updated "+count+" files from ZIP "+preview.remote.head.take(8)+"; reopen Godot.")
@@ -223,7 +223,7 @@ class SyncMonitorService:Service(){
                         }
                     }catch(ex:CancellationException){throw ex}catch(ex:Exception){
                         working=false;automatic=false;updatePending=true
-                        report("Automatic writes paused: "+Redactor.redact(ex.message?:ex.javaClass.simpleName)+". Open MaxRepo for recovery or retry from the bubble.")
+                        report("Failed at ["+lastMessage+"]: "+Redactor.redact(ex.message?:ex.javaClass.simpleName)+". Stop monitoring to review recovery in MaxRepo.")
                         // No tight retry loop on network / API errors.
                         manual=false
                         delay(15000)
@@ -244,7 +244,7 @@ class SyncMonitorService:Service(){
         view?.let{runCatching{window?.removeView(it)}}
         view=null;params=null;window=null
         stopForeground(STOP_FOREGROUND_REMOVE)
-        state.value=SyncMonitorStatus(false,if(lastMessage.startsWith("Monitoring paused")||lastMessage.contains("time limit"))lastMessage else "Monitoring stopped.")
+        state.value=SyncMonitorStatus(false,if(lastMessage.startsWith("Monitoring paused")||lastMessage.startsWith("Failed at")||lastMessage.contains("time limit"))lastMessage else "Monitoring stopped.")
         super.onDestroy()
     }
 }

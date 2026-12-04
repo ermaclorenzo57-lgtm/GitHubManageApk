@@ -51,7 +51,21 @@ fun LiveSyncPanel(vm:AppViewModel,initialRepo:String?){
     OutlinedTextField(branch,{branch=it;invalidate()},label={Text("Branch")},enabled=ready,modifier=Modifier.fillMaxWidth(),singleLine=true)
     OutlinedButton(onClick={picker.launch(uri)},enabled=ready){Text("Choose local project folder")}
     Note(uri?.lastPathSegment?:"No folder selected")
+    if(uri!=null){
+        val grant=vm.ctx.contentResolver.persistedUriPermissions.any{it.uri==uri&&it.isReadPermission&&it.isWritePermission}
+        Note(if(grant)"Folder permission: read/write granted" else "Folder permission missing — choose the folder again.")
+    }
     val linked=uri!=null&&repo.isNotBlank()&&branch.isNotBlank()
+    OutlinedButton(onClick={
+        vm.op{
+            status="Testing selected folder write access…"
+            try{
+                val folder=requireNotNull(uri)
+                val count=kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO){SyncLocal(vm.ctx,folder).probe()}
+                status="Folder write test PASSED: created, read, verified and removed a temporary file. "+count+" existing project files."
+            }catch(ex:kotlinx.coroutines.CancellationException){throw ex}catch(ex:Exception){status="Folder write test FAILED: "+errText(ex)}
+        }
+    },enabled=ready&&uri!=null){Text("Test folder write access")}
     Button(onClick={
         vm.op{preview=null;status="Checking project…";try{
             val e=engine();backup=e.hasBackup();recovery=e.needsRecovery();archived=e.archivedCount();val p=e.preview();preview=p;selected=SyncCore.defaultCopyPaths(p.changes.take(150))
@@ -168,7 +182,7 @@ fun LiveSyncPanel(vm:AppViewModel,initialRepo:String?){
                     "Overwrite from ZIP"->{
                         require(!e.needsRecovery()){"Previous update requires recovery review. Preview clone / sync to manage its backup."}
                         val current=e.preview()
-                        val count=e.applyAutomatic(current)
+                        val count=e.applyAutomatic(current){stage->status=stage}
                         prefs.edit().putString("repo",repo.trim()).putString("branch",branch.trim()).putString("folder",uri.toString()).apply()
                         if(count==0)"Verified "+current.remote.head.take(8)+" — local files match GitHub."
                         else "ZIP applied: "+count+" files overwritten and verified at "+current.remote.head.take(8)+". Reopen Godot."
@@ -181,7 +195,7 @@ fun LiveSyncPanel(vm:AppViewModel,initialRepo:String?){
                 }
                 preview=null;backup=e.hasBackup();recovery=e.needsRecovery();archived=e.archivedCount()
             }catch(ex:kotlinx.coroutines.CancellationException){throw ex}catch(ex:Exception){
-                status=errText(ex);preview=null
+                status="Failed at ["+status+"]: "+errText(ex);preview=null
                 try{val e=engine();backup=e.hasBackup();recovery=e.needsRecovery();archived=e.archivedCount()}catch(_:Exception){backup=false;recovery=true}
             }}
         }){Text(action)}},dismissButton={TextButton(onClick={confirm=""}){Text("Cancel")}})
