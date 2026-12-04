@@ -35,6 +35,16 @@ object SyncCore {
                 else -> SyncChange(p,l,r,SyncDirection.CONFLICT)
             }
         }
+    // File-manager copy is additive/replacing only. Never infer a delete or replace a
+    // conflicting file unless that exact path was explicitly selected.
+    fun defaultCopyPaths(changes:List<SyncChange>):Set<String> =
+        changes.filter{it.direction==SyncDirection.PULL && it.remote!=null}.map{it.path}.toSet()
+    fun copyRows(changes:List<SyncChange>,selected:Set<String>):List<SyncChange> {
+        val candidates=changes.filter{it.remote!=null && it.local!=it.remote &&
+            it.direction in listOf(SyncDirection.PULL,SyncDirection.CONFLICT)}
+        require(selected.all{p->candidates.any{it.path==p}}){"Invalid copy selection."}
+        return candidates.filter{it.path in selected}.map{it.copy(direction=SyncDirection.PULL)}
+    }
     fun nextBase(base:Map<String,String>,local:Map<String,String>,remote:Map<String,String>,applied:List<SyncChange>):Map<String,String> {
         val out=base.toMutableMap()
         fun put(p:String,v:String?){if(v==null)out.remove(p) else out[p]=v}

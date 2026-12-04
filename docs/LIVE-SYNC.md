@@ -9,3 +9,6 @@ Preview limits: 20 MiB per file, 5,000 files, 150 changes per operation, 256 MiB
 Local pull uses a staged private recovery backup and post-write verification. SAF cannot guarantee atomic project-wide writes. A failed pull may require restoring or manually inspecting the backup. The UI requires clearing the previous pull backup before subsequent changes. Close Godot before applying changes and retain an independent backup. Use a disposable private test repository and a disposable local project first.
 
 Testing: planner JVM tests added. CI and device validation are required; no production APK or release has been published. Existing package identity and signing are unchanged.
+
+## File-manager copy mode
+Incoming additions and updates are selected automatically. Conflicting files are not selected unless explicitly chosen. Local-only files and remote deletions are preserved. Copies keep the staged recovery backup and do not advance the baseline for skipped conflicts. Added regression tests for the potato fixture's conflict and generated UID file. Build and device results pending.

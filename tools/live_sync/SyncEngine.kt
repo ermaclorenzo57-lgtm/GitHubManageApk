@@ -157,10 +157,16 @@ class SyncEngine(ctx:Context,account:String,uri:Uri,repo:String,branch:String,ht
         require("project.godot" in r.files || "project.godot" in l){"Select a Godot project or clone a repository containing project.godot."}
         return SyncPreview(b,l,r,SyncCore.plan(b,l,r.files))
     }
+    suspend fun copyUpdates(p:SyncPreview,selected:Set<String>):Int =
+        applyRows(p,SyncDirection.PULL,SyncCore.copyRows(p.changes,selected))
     suspend fun apply(p:SyncPreview,direction:SyncDirection):Int{
         require(direction!=SyncDirection.CONFLICT)
         require(p.changes.none{it.direction==SyncDirection.CONFLICT}){"Resolve conflicts before applying changes."}
-        val rows=p.changes.filter{it.direction==direction};require(rows.isNotEmpty())
+        return applyRows(p,direction,p.changes.filter{it.direction==direction})
+    }
+    private suspend fun applyRows(p:SyncPreview,direction:SyncDirection,rows:List<SyncChange>):Int{
+        require(rows.isNotEmpty() && rows.size<=150){"Choose between 1 and 150 files."}
+        require(rows.all{it.direction==direction})
         require(remote.head()==p.remote.head){"Remote changed. Preview again."}
         withContext(Dispatchers.IO){require(local.scan()==p.local && base()==p.base){"Local files or baseline changed. Preview again."}}
         // Reject file-to-directory transitions instead of risking partial replacement.

@@ -21,6 +21,23 @@ class SyncCoreTest {
         assertEquals(SyncDirection.PUSH,SyncCore.plan(b,emptyMap(),b).single().direction)
         assertTrue(SyncCore.plan(b,emptyMap(),emptyMap()).isEmpty())
     }
+    @Test fun potatoCopyWithConflict(){
+        val base=mapOf("main.gd" to "old","main.tscn" to "old","README.md" to "old","project.godot" to "old")
+        val local=base+mapOf("project.godot" to "local","main.gd.uid" to "uid")
+        val remote=base+mapOf("main.gd" to "new","main.tscn" to "new","README.md" to "new","project.godot" to "remote")
+        val changes=SyncCore.plan(base,local,remote)
+        val selected=SyncCore.defaultCopyPaths(changes)
+        assertEquals(setOf("main.gd","main.tscn","README.md"),selected)
+        val rows=SyncCore.copyRows(changes,selected)
+        assertEquals(3,rows.size)
+        assertEquals("old",SyncCore.nextBase(base,local,remote,rows)["project.godot"])
+        assertEquals(4,SyncCore.copyRows(changes,selected+"project.godot").size)
+    }
+    @Test fun copyNeverDeletesOrUploads(){
+        val changes=listOf(SyncChange("gone","old",null,SyncDirection.PULL),SyncChange("local","new",null,SyncDirection.PUSH),SyncChange("new",null,"new",SyncDirection.PULL))
+        assertEquals(setOf("new"),SyncCore.defaultCopyPaths(changes))
+        for(path in listOf("gone","local")){try{SyncCore.copyRows(changes,setOf(path));fail("Invalid selection")}catch(_:IllegalArgumentException){}}
+    }
     @Test fun exclusions(){
         listOf("../x","a/.git/config","a/.godot/cache","a/.env","/root","a\\b",".github/workflows/a.yml","a/private.pem","export_presets.cfg").forEach{assertFalse(it,SyncCore.allowed(it))}
         listOf("project.godot","scenes/main.tscn","assets/hero.glb",".gdignore").forEach{assertTrue(it,SyncCore.allowed(it))}

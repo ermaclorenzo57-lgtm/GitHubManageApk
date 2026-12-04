@@ -24,12 +24,13 @@ fun LiveSyncPanel(vm:AppViewModel,initialRepo:String?){
     var backup by remember {mutableStateOf(false)}
     var auto by remember {mutableStateOf(false)}
     var confirm by remember {mutableStateOf("")}
+    var selected by remember {mutableStateOf<Set<String>>(emptySet())}
     val ready=vm.busy==0
     fun engine():SyncEngine{
         check(vm.login==account)
         return SyncEngine(vm.ctx,account,requireNotNull(uri),repo.trim(),branch.trim(),vm.api().http)
     }
-    fun invalidate(){preview=null;backup=false;auto=false;status=""}
+    fun invalidate(){preview=null;selected=emptySet();backup=false;auto=false;status=""}
     val picker=rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()){selected->
         if(selected!=null){
             try{vm.ctx.contentResolver.takePersistableUriPermission(selected,Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION);uri=selected;invalidate()}
@@ -37,7 +38,7 @@ fun LiveSyncPanel(vm:AppViewModel,initialRepo:String?){
         }
     }
     H("Godot Live Sync")
-    Note("Desktop-style clone, pull and push through GitHub. Choose a private, initialized repository and a local folder. Close Godot before applying updates. This preview uses GitHub snapshots, not a local .git checkout.")
+    Note("Copy updates from GitHub into the same local folder, like a file manager. Incoming files are selected by default; conflicting files are kept unless you explicitly select them. Close Godot before copying.")
     OutlinedTextField(repo,{repo=it;invalidate()},label={Text("Repository (owner/name)")},enabled=ready,modifier=Modifier.fillMaxWidth(),singleLine=true)
     OutlinedTextField(branch,{branch=it;invalidate()},label={Text("Branch")},enabled=ready,modifier=Modifier.fillMaxWidth(),singleLine=true)
     OutlinedButton(onClick={picker.launch(uri)},enabled=ready){Text("Choose local project folder")}
@@ -45,7 +46,7 @@ fun LiveSyncPanel(vm:AppViewModel,initialRepo:String?){
     val linked=uri!=null&&repo.isNotBlank()&&branch.isNotBlank()
     Button(onClick={
         vm.op{preview=null;status="Checking project…";try{
-            val e=engine();backup=e.hasBackup();val p=e.preview();preview=p
+            val e=engine();backup=e.hasBackup();val p=e.preview();preview=p;selected=SyncCore.defaultCopyPaths(p.changes.take(150))
             prefs.edit().putString("repo",repo.trim()).putString("branch",branch.trim()).putString("folder",uri.toString()).apply()
             status="Preview ready."
         }catch(ex:kotlinx.coroutines.CancellationException){throw ex}catch(ex:Exception){status=errText(ex)}}
@@ -58,12 +59,19 @@ fun LiveSyncPanel(vm:AppViewModel,initialRepo:String?){
         val pushes=p.changes.count{it.direction==SyncDirection.PUSH}
         Note("Incoming: "+pulls+" · Outgoing: "+pushes+" · Conflicts: "+conflicts)
         p.changes.take(150).forEach{c->
-            val remove=when(c.direction){SyncDirection.PULL->c.remote==null;SyncDirection.PUSH->c.local==null;else->false}
-            Text(c.direction.name+(if(remove)" DELETE " else " ")+c.path,style=MaterialTheme.typography.bodySmall)
+            if(c.remote!=null && c.direction!=SyncDirection.PUSH){
+                Row(Modifier.fillMaxWidth(),verticalAlignment=androidx.compose.ui.Alignment.CenterVertically){
+                    Checkbox(checked=c.path in selected,onCheckedChange={checked->selected=if(checked)selected+c.path else selected-c.path},enabled=ready)
+                    Column(Modifier.weight(1f)){
+                        Text(c.path,style=MaterialTheme.typography.bodyMedium)
+                        Note(if(c.direction==SyncDirection.CONFLICT) "Conflict — select only to replace your local file" else if(c.local==null) "New remote file" else "Updated remote file")
+                    }
+                }
+            }else Note(c.path+if(c.direction==SyncDirection.PULL)" — remote deletion; keep local copy" else " — local change; kept on device")
         }
-        if(p.changes.size>150)Note("More than 150 changes: bulk apply disabled until a smaller batch can be reviewed.")
-        if(conflicts>0)Note("Both sides changed the same file. Resolve manually and preview again. No files will be overwritten.")
-        Button(onClick={confirm="Pull"},enabled=ready&&conflicts==0&&pulls>0&&!backup&&p.changes.size<=150){Text(if(p.local.isEmpty())"Clone into folder" else "Pull changes")}
+        if(p.changes.size>150)Note("Showing first 150 changes. Copy selected files in batches, then preview again.")
+        if(conflicts>0)Note("Conflicting files are skipped by default. You can still copy other updates.")
+        Button(onClick={confirm="Copy"},enabled=ready&&selected.isNotEmpty()&&!backup){Text(if(p.local.isEmpty())"Clone into folder" else "Copy selected updates ("+selected.size+")")}
         OutlinedButton(onClick={confirm="Push"},enabled=ready&&conflicts==0&&pushes>0&&!backup&&p.changes.size<=150){Text("Push changes")}
         Row{Checkbox(checked=auto,onCheckedChange={auto=it},enabled=ready);Text("Check branch updates while this screen is open")}
     }
@@ -84,15 +92,15 @@ fun LiveSyncPanel(vm:AppViewModel,initialRepo:String?){
         val action=confirm
         AlertDialog(onDismissRequest={confirm=""},title={Text(action+" project changes?")},text={Text(when(action){
             "Push"->"Upload all reviewed outgoing files, including deletions, to the selected private repository. Check that no secrets are included."
-            "Pull"->"Apply reviewed incoming files and deletions to this folder. A recovery backup will be staged first. Close Godot before continuing."
+            "Copy"->"Copy "+selected.size+" selected remote files into this folder. Replace "+p?.changes.orEmpty().count{it.path in selected && it.direction==SyncDirection.CONFLICT}+" explicitly selected conflicting files. No remote deletions will be applied; local-only files stay. A backup will be staged first. Close Godot before continuing."
             "Restore"->"Restore local files from the last pull if they have not changed since then."
             else->"Permanently discard the last pull recovery backup."
         })},confirmButton={TextButton(onClick={
-            confirm="";auto=false;val old=preview
+            confirm="";auto=false;val old=preview;val chosen=selected.toSet()
             vm.op{try{
                 val e=engine()
                 status=when(action){
-                    "Pull"->"Applied "+e.apply(requireNotNull(old),SyncDirection.PULL)+" incoming changes."
+                    "Copy"->"Copied "+e.copyUpdates(requireNotNull(old),chosen)+" files. Local-only and unselected files were preserved."
                     "Push"->"Committed "+e.apply(requireNotNull(old),SyncDirection.PUSH)+" outgoing changes."
                     "Restore"->{e.restore();"Restored local files."}
                     else->{e.discardBackup();"Recovery backup discarded."}
