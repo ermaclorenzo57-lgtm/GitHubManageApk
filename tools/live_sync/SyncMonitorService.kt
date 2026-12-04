@@ -11,6 +11,7 @@ import android.view.*
 import android.widget.TextView
 import android.widget.Button
 import android.widget.LinearLayout
+import android.widget.ScrollView
 import android.media.AudioManager
 import android.media.ToneGenerator
 import kotlinx.coroutines.channels.Channel
@@ -33,7 +34,7 @@ class SyncMonitorService:Service(){
     private var params:WindowManager.LayoutParams?=null
     private var window:WindowManager?=null
     private var lastMessage=""
-    private var menu:LinearLayout?=null
+    private var menu:ScrollView?=null
     private var menuStatus:TextView?=null
     private var menuDownload:Button?=null
     private var menuPause:Button?=null
@@ -44,7 +45,6 @@ class SyncMonitorService:Service(){
     private var updatePending=false
     private val requests=Channel<Unit>(Channel.CONFLATED)
     private var chimeJob:Job?=null
-    private var tone:ToneGenerator?=null
     override fun onBind(intent:Intent?):IBinder?=null
     private fun notification(text:String):Notification{
         val launch=PendingIntent.getActivity(this,0,Intent(this,MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP),PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
@@ -139,26 +139,30 @@ class SyncMonitorService:Service(){
         action("Open MaxRepo"){closeMenu();startActivity(Intent(this,MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP))}
         action("Close menu"){closeMenu()}
         action("Hide floating icon / stop"){closeMenu();stopSelf()}
+        val scroll=ScrollView(this).apply{isFillViewport=false;addView(panel)}
+        val width=minOf(dp(350),(resources.displayMetrics.widthPixels-dp(24)).coerceAtLeast(dp(180)))
+        panel.measure(View.MeasureSpec.makeMeasureSpec(width,View.MeasureSpec.EXACTLY),View.MeasureSpec.makeMeasureSpec(0,View.MeasureSpec.UNSPECIFIED))
+        val height=minOf(panel.measuredHeight,(resources.displayMetrics.heightPixels-dp(48)).coerceAtLeast(dp(140)))
         val lp=WindowManager.LayoutParams(
-            minOf(dp(350),(resources.displayMetrics.widthPixels-dp(24)).coerceAtLeast(dp(180))),
-            WindowManager.LayoutParams.WRAP_CONTENT,WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+            width,height,WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,PixelFormat.TRANSLUCENT
         ).apply{gravity=Gravity.CENTER}
-        try{wm.addView(panel,lp);menu=panel}catch(_:Exception){closeMenu();report("Floating menu unavailable; open MaxRepo.")}
+        try{wm.addView(scroll,lp);menu=scroll}catch(_:Exception){closeMenu();report("Floating menu unavailable; open MaxRepo.")}
     }
     private fun ding(){
         if(!sound||getSystemService(AudioManager::class.java).ringerMode!=AudioManager.RINGER_MODE_NORMAL)return
         chimeJob?.cancel()
         chimeJob=scope.launch{
+            var generator:ToneGenerator?=null
             try{
-                val generator=ToneGenerator(AudioManager.STREAM_NOTIFICATION,55)
-                tone=generator
-                generator.startTone(ToneGenerator.TONE_PROP_BEEP,130)
+                val g=ToneGenerator(AudioManager.STREAM_NOTIFICATION,55)
+                generator=g
+                g.startTone(ToneGenerator.TONE_PROP_BEEP,130)
                 delay(220)
-                generator.startTone(ToneGenerator.TONE_PROP_BEEP,130)
+                g.startTone(ToneGenerator.TONE_PROP_BEEP,130)
                 delay(170)
             }catch(ex:CancellationException){throw ex}catch(_:Exception){}
-            finally{tone?.release();tone=null}
+            finally{generator?.release()}
         }
     }
     private fun wifiConnected():Boolean{
@@ -204,7 +208,7 @@ class SyncMonitorService:Service(){
                             if(manual || (automatic && (first||changed))){
                                 working=true
                                 report("Checking ZIP snapshot "+head.take(8)+"…")
-                                require(!engine.needsRecovery()){"Previous update requires recovery review in MaxRepo."}
+                                require(!engine.needsRecovery()){"Previous update requires recovery review. Stop monitoring and open MaxRepo."}
                                 val preview=engine.preview()
                                 check(Prefs(applicationContext).activeLogin==account){"Account changed."}
                                 if(wifi)require(wifiConnected()){"Wi-Fi disconnected."}
