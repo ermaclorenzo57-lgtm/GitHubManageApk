@@ -27,7 +27,8 @@ fun LiveSyncPanel(vm:AppViewModel,initialRepo:String?){
     var archived by remember {mutableIntStateOf(0)}
     var auto by remember {mutableStateOf(false)}
     var autoApprove by remember {mutableStateOf(false)}
-    var bubble by remember {mutableStateOf(false)}
+    var bubble by remember {mutableStateOf(true)}
+    var chime by remember {mutableStateOf(true)}
     var wifiOnly by remember {mutableStateOf(false)}
     val monitor by SyncMonitorService.state.collectAsState()
     var confirm by remember {mutableStateOf("")}
@@ -66,7 +67,7 @@ fun LiveSyncPanel(vm:AppViewModel,initialRepo:String?){
     Note("Checks the selected branch every five seconds during a user-started monitoring session. Downloads only when a new commit appears. Android or GitHub may suspend or slow checks.")
     if(monitor.running){
         Note(monitor.message)
-        OutlinedButton(onClick={vm.ctx.stopService(Intent(vm.ctx,SyncMonitorService::class.java))}){Text("Stop automatic sync")}
+        OutlinedButton(onClick={vm.ctx.stopService(Intent(vm.ctx,SyncMonitorService::class.java))}){Text("Stop monitoring and hide bubble")}
     }else{
         if(monitor.message.isNotBlank())Note(monitor.message)
         Row(verticalAlignment=androidx.compose.ui.Alignment.CenterVertically){
@@ -76,17 +77,22 @@ fun LiveSyncPanel(vm:AppViewModel,initialRepo:String?){
         Note("GitHub wins: auto-approve downloads the full ZIP when files differ and replaces all differing matching project files, including local edits. Backups are required. Local-only files are preserved; nothing is pushed or deleted automatically. Save and close Godot before enabling. Stop monitoring before editing.")
         Row(verticalAlignment=androidx.compose.ui.Alignment.CenterVertically){
             Checkbox(checked=bubble,onCheckedChange={bubble=it},enabled=ready)
-            Text("Show floating MaxRepo bubble")
+            Text("Keep floating MaxRepo icon on screen")
         }
         if(bubble&&!Settings.canDrawOverlays(vm.ctx)){
             OutlinedButton(onClick={vm.ctx.startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION,Uri.parse("package:"+vm.ctx.packageName)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))}){Text("Grant floating bubble permission")}
         }
         Row(verticalAlignment=androidx.compose.ui.Alignment.CenterVertically){
+            Checkbox(checked=chime,onCheckedChange={chime=it},enabled=ready)
+            Text("Double ding when a new commit is detected")
+        }
+        Note("Leave auto-approve off for manual updates. The floating icon stays active while you use other apps; tap it for ZIP controls.")
+        Row(verticalAlignment=androidx.compose.ui.Alignment.CenterVertically){
             Checkbox(checked=wifiOnly,onCheckedChange={wifiOnly=it},enabled=ready)
             Text("Wi-Fi only")
         }
-        Button(onClick={confirm="Start monitor"},enabled=ready&&linked){
-            Text(if(autoApprove)"Start 5-second ZIP overwrite" else "Start 5-second monitoring")
+        Button(onClick={confirm="Start monitor"},enabled=ready&&linked&&(!bubble||Settings.canDrawOverlays(vm.ctx))){
+            Text(if(autoApprove)"Start 5-second ZIP overwrite" else if(bubble)"Enable floating icon and change alerts" else "Start 5-second monitoring")
         }
     }
     if(backup){
@@ -148,7 +154,7 @@ fun LiveSyncPanel(vm:AppViewModel,initialRepo:String?){
                     val i=Intent(vm.ctx,SyncMonitorService::class.java)
                         .putExtra("account",account).putExtra("repo",repo.trim()).putExtra("branch",branch.trim())
                         .putExtra("folder",folder.toString()).putExtra("approve",autoApprove)
-                        .putExtra("bubble",bubble).putExtra("wifi",wifiOnly)
+                        .putExtra("bubble",bubble).putExtra("wifi",wifiOnly).putExtra("sound",chime)
                     vm.ctx.startForegroundService(i)
                     preview=null
                     status="Starting monitoring session."
