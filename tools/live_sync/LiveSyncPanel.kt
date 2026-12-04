@@ -44,9 +44,8 @@ fun LiveSyncPanel(vm:AppViewModel,initialRepo:String?){
     Note(uri?.lastPathSegment?:"No folder selected")
     val linked=uri!=null&&repo.isNotBlank()&&branch.isNotBlank()
     Button(onClick={
-        val e=engine()
         vm.op{preview=null;status="Checking project…";try{
-            val p=e.preview();preview=p;backup=e.hasBackup()
+            val e=engine();backup=e.hasBackup();val p=e.preview();preview=p
             prefs.edit().putString("repo",repo.trim()).putString("branch",branch.trim()).putString("folder",uri.toString()).apply()
             status="Preview ready."
         }catch(ex:kotlinx.coroutines.CancellationException){throw ex}catch(ex:Exception){status=errText(ex)}}
@@ -89,8 +88,9 @@ fun LiveSyncPanel(vm:AppViewModel,initialRepo:String?){
             "Restore"->"Restore local files from the last pull if they have not changed since then."
             else->"Permanently discard the last pull recovery backup."
         })},confirmButton={TextButton(onClick={
-            confirm="";auto=false;val e=engine();val old=preview
+            confirm="";auto=false;val old=preview
             vm.op{try{
+                val e=engine()
                 status=when(action){
                     "Pull"->"Applied "+e.apply(requireNotNull(old),SyncDirection.PULL)+" incoming changes."
                     "Push"->"Committed "+e.apply(requireNotNull(old),SyncDirection.PUSH)+" outgoing changes."
@@ -98,7 +98,7 @@ fun LiveSyncPanel(vm:AppViewModel,initialRepo:String?){
                     else->{e.discardBackup();"Recovery backup discarded."}
                 }
                 preview=null;backup=e.hasBackup()
-            }catch(ex:kotlinx.coroutines.CancellationException){throw ex}catch(ex:Exception){status=errText(ex);preview=null;backup=e.hasBackup()}}
+            }catch(ex:kotlinx.coroutines.CancellationException){throw ex}catch(ex:Exception){status=errText(ex);preview=null;backup=try{engine().hasBackup()}catch(_:Exception){false}}}
         }){Text(action)}},dismissButton={TextButton(onClick={confirm=""}){Text("Cancel")}})
     }
     OutlinedButton(onClick={

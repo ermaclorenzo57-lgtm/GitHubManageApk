@@ -109,7 +109,8 @@ class SyncRemote(private val http:GitHubHttp,repo:String,private val branch:Stri
         val o=req("GET","/git/blobs/"+checkedSha(sha))
         require(o.s("encoding")=="base64")
         val data=Base64.getMimeDecoder().decode(o.s("content")?:error("Missing blob."))
-        require(data.size<=SyncCore.MAX_FILE && SyncCore.sha(data)==sha){"Blob verification failed."};return data
+        require(data.size<=SyncCore.MAX_FILE && SyncCore.sha(data)==sha){"Blob verification failed."}
+        require(!data.take(64).toByteArray().toString(Charsets.UTF_8).startsWith("version https://git-lfs.github.com/spec/v1")){"Git LFS objects are not supported."};return data
     }
     suspend fun push(snapshot:RemoteSyncSnapshot,changes:List<SyncChange>,local:SyncLocal):String {
         verifyPrivate();require(head()==snapshot.head){"Branch changed. Preview again."}
@@ -150,7 +151,9 @@ class SyncEngine(ctx:Context,account:String,uri:Uri,repo:String,branch:String,ht
     }
     suspend fun head()=remote.head()
     suspend fun preview():SyncPreview{
-        val r=remote.snapshot();val l=withContext(Dispatchers.IO){local.scan()};val b=withContext(Dispatchers.IO){base()}
+        val r=remote.snapshot();val l=withContext(Dispatchers.IO){local.scan()};val b=withContext(Dispatchers.IO){
+            val old=base();val updated=SyncCore.nextBase(old,l,r.files,emptyList());if(old!=updated)saveBase(updated);updated
+        }
         require("project.godot" in r.files || "project.godot" in l){"Select a Godot project or clone a repository containing project.godot."}
         return SyncPreview(b,l,r,SyncCore.plan(b,l,r.files))
     }
